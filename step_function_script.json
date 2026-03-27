@@ -1,0 +1,255 @@
+{
+  "Comment": "Sales Data Pipeline — End to End",
+  "StartAt": "RunGlueETL",
+  "States": {
+    "RunGlueETL": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::glue:startJobRun.sync",
+      "Parameters": {
+        "JobName": "sales_etl_job"
+      },
+      "ResultPath": "$.glue_result",
+      "Next": "RunRawCrawler",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "NotifyFailure",
+          "ResultPath": "$.error"
+        }
+      ]
+    },
+    "RunRawCrawler": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:glue:startCrawler",
+      "Parameters": {
+        "Name": "sales_raw_crawler"
+      },
+      "Next": "WaitRawCrawler",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "NotifyFailure",
+          "ResultPath": "$.error"
+        }
+      ]
+    },
+    "WaitRawCrawler": {
+      "Type": "Wait",
+      "Seconds": 15,
+      "Next": "CheckRawCrawler"
+    },
+    "CheckRawCrawler": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:glue:getCrawler",
+      "Parameters": {
+        "Name": "sales_raw_crawler"
+      },
+      "Next": "IsRawCrawlerDone",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "NotifyFailure",
+          "ResultPath": "$.error"
+        }
+      ]
+    },
+    "IsRawCrawlerDone": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.Crawler.State",
+          "StringEquals": "READY",
+          "Next": "RunProcessedCrawler"
+        }
+      ],
+      "Default": "WaitRawCrawler"
+    },
+    "RunProcessedCrawler": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:glue:startCrawler",
+      "Parameters": {
+        "Name": "sales_processed_crawler"
+      },
+      "Next": "WaitProcessedCrawler",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "NotifyFailure",
+          "ResultPath": "$.error"
+        }
+      ]
+    },
+    "WaitProcessedCrawler": {
+      "Type": "Wait",
+      "Seconds": 15,
+      "Next": "CheckProcessedCrawler"
+    },
+    "CheckProcessedCrawler": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:glue:getCrawler",
+      "Parameters": {
+        "Name": "sales_processed_crawler"
+      },
+      "Next": "IsProcessedCrawlerDone",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "NotifyFailure",
+          "ResultPath": "$.error"
+        }
+      ]
+    },
+    "IsProcessedCrawlerDone": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.Crawler.State",
+          "StringEquals": "READY",
+          "Next": "RunECSTask"
+        }
+      ],
+      "Default": "WaitProcessedCrawler"
+    },
+    "RunECSTask": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::ecs:runTask.sync",
+      "Parameters": {
+        "Cluster": "sales-pipeline-cluster",
+        "TaskDefinition": "sales-processor-task",
+        "LaunchType": "FARGATE",
+        "NetworkConfiguration": {
+          "AwsvpcConfiguration": {
+            "Subnets": [
+              "subnet-0f94a8bc5f1b3398e",
+              "subnet-0552f82679ad71f0e"
+            ],
+            "SecurityGroups": [
+              "sg-0cdab78f93ea6e1c0"
+            ],
+            "AssignPublicIp": "ENABLED"
+          }
+        },
+        "Overrides": {
+          "TaskRoleArn": "arn:aws:iam::898534748366:role/ECS-Task-Role",
+          "ExecutionRoleArn": "arn:aws:iam::898534748366:role/ECS-Task-Role",
+          "ContainerOverrides": [
+            {
+              "Name": "sales-processor",
+              "Environment": [
+                {
+                  "Name": "BUCKET_NAME",
+                  "Value": "my-pipeline-bucket-2026"
+                },
+                {
+                  "Name": "GLUE_DATABASE",
+                  "Value": "sales_pipeline_db"
+                },
+                {
+                  "Name": "GLUE_TABLE",
+                  "Value": "processed_sales_cleaned_parquet"
+                },
+                {
+                  "Name": "INPUT_KEY",
+                  "Value": "processed/sales_cleaned.parquet"
+                },
+                {
+                  "Name": "AWS_REGION",
+                  "Value": "ap-south-1"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "ResultPath": "$.ecs_result",
+      "Next": "LoadToRDSAndRedshift",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "NotifyFailure",
+          "ResultPath": "$.error"
+        }
+      ]
+    },
+    "LoadToRDSAndRedshift": {
+      "Type": "Parallel",
+      "Branches": [
+        {
+          "StartAt": "LoadToRDS",
+          "States": {
+            "LoadToRDS": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::lambda:invoke",
+              "Parameters": {
+                "FunctionName": "load-rds-lambda",
+                "Payload.$": "$"
+              },
+              "End": true
+            }
+          }
+        },
+        {
+          "StartAt": "LoadToRedshift",
+          "States": {
+            "LoadToRedshift": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::lambda:invoke",
+              "Parameters": {
+                "FunctionName": "load-redshift-lambda",
+                "Payload.$": "$"
+              },
+              "End": true
+            }
+          }
+        }
+      ],
+      "Next": "PipelineSucceeded",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "NotifyFailure",
+          "ResultPath": "$.error"
+        }
+      ]
+    },
+    "PipelineSucceeded": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "arn:aws:sns:ap-south-1:898534748366:pipeline-alerts",
+        "Message": "Sales pipeline completed successfully!",
+        "Subject": "Pipeline SUCCESS"
+      },
+      "End": true
+    },
+    "NotifyFailure": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "arn:aws:sns:ap-south-1:898534748366:pipeline-alerts",
+        "Message.$": "States.Format('Pipeline FAILED. Error: {}', $.error)",
+        "Subject": "Pipeline FAILED"
+      },
+      "Next": "PipelineFailed"
+    },
+    "PipelineFailed": {
+      "Type": "Fail",
+      "Error": "PipelineError",
+      "Cause": "One or more steps failed"
+    }
+  }
+}
